@@ -23,8 +23,13 @@ use super::vad::{ContinuousVadProcessor};
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
 /// accumulated-speech-buffer warning threshold. Bounded live segmentation
-/// during continuous speech is tracked separately in #756.
+/// during continuous speech is handled by `VAD_MAX_SEGMENT_DURATION_MS` (#756).
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
+
+/// Upper bound for a live VAD segment during uninterrupted speech. Without it a
+/// continuous talker (or a video played as system audio) produces 60s+ segments
+/// and the live transcript only appears once they finally end.
+const VAD_MAX_SEGMENT_DURATION_MS: u32 = 8000;
 
 /// Ring buffer for synchronized audio mixing
 /// Accumulates samples from mic and system streams until we have aligned windows
@@ -756,7 +761,8 @@ impl AudioPipeline {
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
         let vad_processor =
-            ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+            ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?
+                .with_max_segment_duration(VAD_MAX_SEGMENT_DURATION_MS);
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS

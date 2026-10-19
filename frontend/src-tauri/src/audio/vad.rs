@@ -30,6 +30,10 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     // State tracking for smart logging
     last_logged_state: bool,
+    // Optional cap on segment length during uninterrupted speech (live path)
+    max_segment_samples: Option<usize>,
+    // Samples of the current speech already emitted by a forced split
+    emitted_in_current_speech: usize,
 }
 
 impl ContinuousVadProcessor {
@@ -84,7 +88,23 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             // Initialize state tracking
             last_logged_state: false,
+            max_segment_samples: None,
+            emitted_in_current_speech: 0,
         })
+    }
+
+    /// Emit a segment every `max_duration_ms` of uninterrupted speech instead of
+    /// waiting for a qualifying silence. Keeps live transcript latency bounded.
+    pub fn with_max_segment_duration(mut self, max_duration_ms: u32) -> Self {
+        self.max_segment_samples =
+            Some((VAD_SAMPLE_RATE as usize * max_duration_ms as usize) / 1000);
+        self
+    }
+
+    fn segment_start_ms(&self) -> f64 {
+        ((self.speech_start_sample + self.emitted_in_current_speech) as f64
+            / VAD_SAMPLE_RATE as f64)
+            * 1000.0
     }
 
     /// Process incoming audio samples and return any complete speech segments
@@ -209,9 +229,9 @@ impl ContinuousVadProcessor {
                     real_sample_count
                 ));
             }
-            let samples = active_speech[..real_sample_count].to_vec();
-            let start_ms =
-                (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+            let emitted = self.emitted_in_current_speech.min(real_sample_count);
+            let samples = active_speech[emitted..real_sample_count].to_vec();
+            let start_ms = self.segment_start_ms();
             let end_ms = (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
 
             debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
@@ -224,9 +244,12 @@ impl ContinuousVadProcessor {
                 confidence: 0.8, // Estimated confidence for forced end
             };
 
-            self.speech_segments.push_back(segment);
+            if !segment.samples.is_empty() {
+                self.speech_segments.push_back(segment);
+            }
             self.current_speech.clear();
             self.in_speech = false;
+            self.emitted_in_current_speech = 0;
         }
 
         // Extract all remaining segments
@@ -275,6 +298,7 @@ impl ContinuousVadProcessor {
                     // ~2x the file duration and sorted to the end of the transcript.
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
                     self.current_speech.clear();
+                    self.emitted_in_current_speech = 0;
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
                     // Only log if we were previously in speech state
@@ -291,16 +315,26 @@ impl ContinuousVadProcessor {
                         self.current_speech.clone()
                     };
 
+                    // Drop the part already delivered by forced splits
+                    let emitted = self.emitted_in_current_speech.min(speech_samples.len());
+                    let segment_start_ms = if emitted > 0 {
+                        self.segment_start_ms()
+                    } else {
+                        start_timestamp_ms as f64
+                    };
+                    let speech_samples = speech_samples[emitted..].to_vec();
+                    self.emitted_in_current_speech = 0;
+
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
                             samples: speech_samples,
-                            start_timestamp_ms: start_timestamp_ms as f64,
+                            start_timestamp_ms: segment_start_ms,
                             end_timestamp_ms: end_timestamp_ms as f64,
                             confidence: 0.9, // VAD confidence
                         };
 
                         info!("VAD: Completed speech segment: {:.1}ms duration, {} samples",
-                              end_timestamp_ms - start_timestamp_ms, segment.samples.len());
+                              end_timestamp_ms as f64 - segment_start_ms, segment.samples.len());
 
                         self.speech_segments.push_back(segment);
                     }
@@ -313,10 +347,36 @@ impl ContinuousVadProcessor {
         // Accumulate speech if we're currently in a speech state
         if self.in_speech {
             self.current_speech.extend_from_slice(chunk);
+            self.split_long_speech();
         }
 
         self.processed_samples += chunk.len();
         Ok(())
+    }
+    /// Force-emit the pending part of an ongoing speech burst once it exceeds the cap
+    fn split_long_speech(&mut self) {
+        let Some(max_samples) = self.max_segment_samples else {
+            return;
+        };
+        let active_speech = self.session.get_current_speech();
+        if active_speech.len() < self.emitted_in_current_speech + max_samples {
+            return;
+        }
+
+        let samples = active_speech[self.emitted_in_current_speech..].to_vec();
+        let start_ms = self.segment_start_ms();
+        let end_ms = start_ms + (samples.len() as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+
+        info!("VAD: Splitting long speech segment at {:.1}s ({} samples)",
+              samples.len() as f64 / VAD_SAMPLE_RATE as f64, samples.len());
+
+        self.emitted_in_current_speech = active_speech.len();
+        self.speech_segments.push_back(SpeechSegment {
+            samples,
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: end_ms,
+            confidence: 0.9,
+        });
     }
 }
 
@@ -591,6 +651,56 @@ mod tests {
 
         // Should find speech segments
         assert!(all_segments.len() >= 1, "Expected at least 1 speech segment");
+    }
+
+    #[test]
+    #[ignore = "needs a real speech recording: set VAD_SPEECH_FIXTURE to an audio file path"]
+    fn test_vad_max_segment_duration_splits_long_speech() {
+        // Synthetic tones are barely detected as speech by Silero, so this runs on a
+        // real recording with long uninterrupted speech (e.g. a podcast or debate).
+        let path = std::env::var("VAD_SPEECH_FIXTURE").expect("VAD_SPEECH_FIXTURE not set");
+        let decoded = crate::audio::decoder::decode_audio_file(std::path::Path::new(&path))
+            .expect("Failed to decode fixture");
+        let audio = decoded.to_whisper_format();
+        let max_ms = 8000u32;
+
+        let run = |max: Option<u32>| {
+            let mut processor = ContinuousVadProcessor::new(16000, 500).expect("Failed to create processor");
+            if let Some(max) = max {
+                processor = processor.with_max_segment_duration(max);
+            }
+            let mut segments = Vec::new();
+            for chunk in audio.chunks(4800) {
+                segments.extend(processor.process_audio(chunk).expect("Processing failed"));
+            }
+            segments.extend(processor.flush().expect("Flush failed"));
+            segments
+        };
+
+        let uncapped = run(None);
+        let capped = run(Some(max_ms));
+        let longest = |segs: &[SpeechSegment]| segs.iter().map(|s| s.samples.len()).max().unwrap_or(0);
+        let max_samples = (16000 * max_ms as usize) / 1000;
+        println!(
+            "uncapped: {} segments (longest {:.1}s), capped: {} segments (longest {:.1}s)",
+            uncapped.len(), longest(&uncapped) as f64 / 16000.0,
+            capped.len(), longest(&capped) as f64 / 16000.0
+        );
+
+        assert!(longest(&uncapped) > max_samples, "Fixture has no speech burst longer than {}ms", max_ms);
+        assert!(capped.len() > uncapped.len(), "Expected long bursts to be split");
+        for (i, seg) in capped.iter().enumerate() {
+            // A split fires on the first 30ms frame past the cap
+            assert!(seg.samples.len() <= max_samples + 480, "Segment {} too long: {} samples", i, seg.samples.len());
+            assert!(seg.end_timestamp_ms > seg.start_timestamp_ms, "Segment {} has invalid timestamps", i);
+        }
+        for pair in capped.windows(2) {
+            assert!(pair[1].start_timestamp_ms >= pair[0].start_timestamp_ms, "Segments out of order");
+        }
+
+        let total = |segs: &[SpeechSegment]| segs.iter().map(|s| s.samples.len()).sum::<usize>() as f64;
+        let ratio = total(&capped) / total(&uncapped);
+        assert!((0.97..=1.03).contains(&ratio), "Split lost or duplicated audio (ratio {:.3})", ratio);
     }
 
     #[test]
