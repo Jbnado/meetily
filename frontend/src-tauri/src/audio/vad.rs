@@ -7,6 +7,8 @@ use std::time::Duration;
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
+// Shortest run of non-speech frames treated as a pause when splitting long speech (60ms)
+const SPLIT_PAUSE_MIN_SAMPLES: usize = VAD_SAMPLE_RATE as usize * 60 / 1000;
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -30,8 +32,9 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     // State tracking for smart logging
     last_logged_state: bool,
-    // Optional cap on segment length during uninterrupted speech (live path)
-    max_segment_samples: Option<usize>,
+    // Optional split of uninterrupted speech (live path): (soft, hard) lengths in samples.
+    // Past `soft` the segment is cut at the next short pause; at `hard` it is cut regardless.
+    segment_split_samples: Option<(usize, usize)>,
     // Samples of the current speech already emitted by a forced split
     emitted_in_current_speech: usize,
 }
@@ -88,16 +91,17 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             // Initialize state tracking
             last_logged_state: false,
-            max_segment_samples: None,
+            segment_split_samples: None,
             emitted_in_current_speech: 0,
         })
     }
 
-    /// Emit a segment every `max_duration_ms` of uninterrupted speech instead of
-    /// waiting for a qualifying silence. Keeps live transcript latency bounded.
-    pub fn with_max_segment_duration(mut self, max_duration_ms: u32) -> Self {
-        self.max_segment_samples =
-            Some((VAD_SAMPLE_RATE as usize * max_duration_ms as usize) / 1000);
+    /// Split uninterrupted speech instead of waiting for a qualifying silence, keeping
+    /// live transcript latency bounded. Once a segment reaches `soft_ms` it is cut at the
+    /// next short pause (so words are not split in half); at `hard_ms` it is cut anyway.
+    pub fn with_segment_split(mut self, soft_ms: u32, hard_ms: u32) -> Self {
+        let to_samples = |ms: u32| (VAD_SAMPLE_RATE as usize * ms as usize) / 1000;
+        self.segment_split_samples = Some((to_samples(soft_ms), to_samples(hard_ms.max(soft_ms))));
         self
     }
 
@@ -353,13 +357,21 @@ impl ContinuousVadProcessor {
         self.processed_samples += chunk.len();
         Ok(())
     }
-    /// Force-emit the pending part of an ongoing speech burst once it exceeds the cap
+    /// Emit the pending part of an ongoing speech burst: at a short pause once it passes
+    /// the soft length, or unconditionally once it reaches the hard length
     fn split_long_speech(&mut self) {
-        let Some(max_samples) = self.max_segment_samples else {
+        let Some((soft_samples, hard_samples)) = self.segment_split_samples else {
             return;
         };
         let active_speech = self.session.get_current_speech();
-        if active_speech.len() < self.emitted_in_current_speech + max_samples {
+        let pending = active_speech.len().saturating_sub(self.emitted_in_current_speech);
+        if pending < soft_samples {
+            return;
+        }
+        // Silero counts frames below the negative threshold even while it still reports
+        // speech (redemption), which marks a breath or gap between words
+        let at_pause = self.session.current_silence_samples() >= SPLIT_PAUSE_MIN_SAMPLES;
+        if !at_pause && pending < hard_samples {
             return;
         }
 
@@ -367,8 +379,9 @@ impl ContinuousVadProcessor {
         let start_ms = self.segment_start_ms();
         let end_ms = start_ms + (samples.len() as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
 
-        info!("VAD: Splitting long speech segment at {:.1}s ({} samples)",
-              samples.len() as f64 / VAD_SAMPLE_RATE as f64, samples.len());
+        info!("VAD: Splitting long speech segment at {:.1}s ({} samples, {})",
+              samples.len() as f64 / VAD_SAMPLE_RATE as f64, samples.len(),
+              if at_pause { "at pause" } else { "forced" });
 
         self.emitted_in_current_speech = active_speech.len();
         self.speech_segments.push_back(SpeechSegment {
@@ -655,7 +668,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs a real speech recording: set VAD_SPEECH_FIXTURE to an audio file path"]
-    fn test_vad_max_segment_duration_splits_long_speech() {
+    fn test_vad_segment_split_cuts_long_speech_at_pauses() {
         // Synthetic tones are barely detected as speech by Silero, so this runs on a
         // real recording with long uninterrupted speech (e.g. a podcast or debate).
         let path = std::env::var("VAD_SPEECH_FIXTURE").expect("VAD_SPEECH_FIXTURE not set");
@@ -663,11 +676,12 @@ mod tests {
             .expect("Failed to decode fixture");
         let audio = decoded.to_whisper_format();
         let max_ms = 8000u32;
+        let hard_ms = 15000u32;
 
         let run = |max: Option<u32>| {
             let mut processor = ContinuousVadProcessor::new(16000, 500).expect("Failed to create processor");
             if let Some(max) = max {
-                processor = processor.with_max_segment_duration(max);
+                processor = processor.with_segment_split(max, hard_ms);
             }
             let mut segments = Vec::new();
             for chunk in audio.chunks(4800) {
@@ -681,6 +695,7 @@ mod tests {
         let capped = run(Some(max_ms));
         let longest = |segs: &[SpeechSegment]| segs.iter().map(|s| s.samples.len()).max().unwrap_or(0);
         let max_samples = (16000 * max_ms as usize) / 1000;
+        let hard_samples = (16000 * hard_ms as usize) / 1000;
         println!(
             "uncapped: {} segments (longest {:.1}s), capped: {} segments (longest {:.1}s)",
             uncapped.len(), longest(&uncapped) as f64 / 16000.0,
@@ -690,8 +705,8 @@ mod tests {
         assert!(longest(&uncapped) > max_samples, "Fixture has no speech burst longer than {}ms", max_ms);
         assert!(capped.len() > uncapped.len(), "Expected long bursts to be split");
         for (i, seg) in capped.iter().enumerate() {
-            // A split fires on the first 30ms frame past the cap
-            assert!(seg.samples.len() <= max_samples + 480, "Segment {} too long: {} samples", i, seg.samples.len());
+            // A forced split fires on the first 30ms frame past the hard length
+            assert!(seg.samples.len() <= hard_samples + 480, "Segment {} too long: {} samples", i, seg.samples.len());
             assert!(seg.end_timestamp_ms > seg.start_timestamp_ms, "Segment {} has invalid timestamps", i);
         }
         for pair in capped.windows(2) {

@@ -23,13 +23,16 @@ use super::vad::{ContinuousVadProcessor};
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
 /// accumulated-speech-buffer warning threshold. Bounded live segmentation
-/// during continuous speech is handled by `VAD_MAX_SEGMENT_DURATION_MS` (#756).
+/// during continuous speech is handled by `VAD_SEGMENT_SPLIT_*_MS` (#756).
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
-/// Upper bound for a live VAD segment during uninterrupted speech. Without it a
-/// continuous talker (or a video played as system audio) produces 60s+ segments
-/// and the live transcript only appears once they finally end.
-const VAD_MAX_SEGMENT_DURATION_MS: u32 = 8000;
+/// Live VAD segment split during uninterrupted speech. Without it a continuous
+/// talker (or a video played as system audio) produces 60s+ segments and the live
+/// transcript only appears once they finally end. Past the soft length a segment is
+/// cut at the next short pause between words; the hard length bounds it when no
+/// pause comes.
+const VAD_SEGMENT_SPLIT_SOFT_MS: u32 = 8000;
+const VAD_SEGMENT_SPLIT_HARD_MS: u32 = 15000;
 
 /// Ring buffer for synchronized audio mixing
 /// Accumulates samples from mic and system streams until we have aligned windows
@@ -762,7 +765,7 @@ impl AudioPipeline {
         // are tracked in #756.
         let vad_processor =
             ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?
-                .with_max_segment_duration(VAD_MAX_SEGMENT_DURATION_MS);
+                .with_segment_split(VAD_SEGMENT_SPLIT_SOFT_MS, VAD_SEGMENT_SPLIT_HARD_MS);
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
