@@ -12,6 +12,10 @@ const DEEPGRAM_LISTEN_URL: &str = "https://api.deepgram.com/v1/listen";
 pub const DEFAULT_DEEPGRAM_MODEL: &str = "nova-3";
 const SAMPLE_RATE: u32 = 16000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// Deepgram closes idle keep-alive connections; drop ours before that happens
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ATTEMPTS: u32 = 3;
+const RETRY_BACKOFF: Duration = Duration::from_millis(300);
 
 /// Deepgram transcription provider (sends each speech chunk to the Deepgram REST API)
 pub struct DeepgramProvider {
@@ -45,6 +49,7 @@ impl DeepgramProvider {
     pub fn new(api_key: String, model: String) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -56,6 +61,27 @@ impl DeepgramProvider {
 
         Ok(Self { client, api_key, model })
     }
+
+    async fn send(&self, wav: Vec<u8>, language: &str) -> Result<reqwest::Response, reqwest::Error> {
+        self.client
+            .post(DEEPGRAM_LISTEN_URL)
+            .query(&[
+                ("model", self.model.as_str()),
+                ("language", language),
+                ("smart_format", "true"),
+                ("punctuate", "true"),
+            ])
+            .header("Authorization", format!("Token {}", self.api_key))
+            .header("Content-Type", "audio/wav")
+            .body(wav)
+            .send()
+            .await
+    }
+}
+
+/// Transient failures worth retrying: dropped connections, timeouts, rate limits and 5xx
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 /// Map the app language preference to a Deepgram language parameter.
@@ -106,31 +132,31 @@ impl TranscriptionProvider for DeepgramProvider {
         let wav = encode_wav_pcm16(&audio, SAMPLE_RATE);
         let started = Instant::now();
 
-        let response = self
-            .client
-            .post(DEEPGRAM_LISTEN_URL)
-            .query(&[
-                ("model", self.model.as_str()),
-                ("language", language.as_str()),
-                ("smart_format", "true"),
-                ("punctuate", "true"),
-            ])
-            .header("Authorization", format!("Token {}", self.api_key))
-            .header("Content-Type", "audio/wav")
-            .body(wav)
-            .send()
-            .await
-            .map_err(|e| TranscriptionError::EngineFailed(format!("Deepgram request failed: {}", e)))?;
+        let mut attempt = 1;
+        let response = loop {
+            let error = match self.send(wav.clone(), &language).await {
+                Ok(response) if response.status().is_success() => break response,
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    let message = format!("Deepgram returned {}: {}", status, body);
+                    if !is_retryable_status(status) {
+                        warn!("{}", message);
+                        return Err(TranscriptionError::EngineFailed(message));
+                    }
+                    message
+                }
+                Err(e) => format!("Deepgram request failed: {}", e),
+            };
 
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            warn!("Deepgram returned {}: {}", status, body);
-            return Err(TranscriptionError::EngineFailed(format!(
-                "Deepgram returned {}: {}",
-                status, body
-            )));
-        }
+            if attempt >= MAX_ATTEMPTS {
+                warn!("{} (giving up after {} attempts)", error, attempt);
+                return Err(TranscriptionError::EngineFailed(error));
+            }
+            warn!("{} (attempt {}/{}, retrying)", error, attempt, MAX_ATTEMPTS);
+            tokio::time::sleep(RETRY_BACKOFF * attempt).await;
+            attempt += 1;
+        };
 
         let parsed: DeepgramResponse = response
             .json()
@@ -192,6 +218,14 @@ mod tests {
         assert_eq!(deepgram_language(None), "multi");
         assert_eq!(deepgram_language(Some("auto")), "multi");
         assert_eq!(deepgram_language(Some("auto-translate")), "multi");
+    }
+
+    #[test]
+    fn retries_only_transient_statuses() {
+        assert!(is_retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(!is_retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!is_retryable_status(reqwest::StatusCode::BAD_REQUEST));
     }
 
     #[test]
