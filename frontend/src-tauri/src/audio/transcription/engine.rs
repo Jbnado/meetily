@@ -135,10 +135,23 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "deepgram" => {
+            info!("🔍 Validating Deepgram API key...");
+            match config.api_key.as_deref().map(str::trim) {
+                Some(key) if !key.is_empty() => {
+                    info!("✅ Deepgram API key configured");
+                    Ok(())
+                }
+                _ => {
+                    warn!("❌ Deepgram selected but no API key configured");
+                    Err("Deepgram API key is not configured. Please add it in the transcription settings.".to_string())
+                }
+            }
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for transcription. Please select 'localWhisper', 'parakeet' or 'deepgram'.",
                 other
             ))
         }
@@ -211,6 +224,15 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "deepgram" => {
+            info!("☁️ Initializing Deepgram transcription provider");
+            let api_key = config
+                .api_key
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| "Deepgram API key is not configured.".to_string())?;
+            let provider = super::deepgram_provider::DeepgramProvider::new(api_key, config.model)?;
+            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");

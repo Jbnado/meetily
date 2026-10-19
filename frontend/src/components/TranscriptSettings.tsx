@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Input } from './ui/input';
 import { Button } from './ui/button';
@@ -27,6 +28,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+    const [cloudModel, setCloudModel] = useState<string>(transcriptModelConfig.model);
+    const [isSavingCloudConfig, setIsSavingCloudConfig] = useState<boolean>(false);
 
     // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
     useEffect(() => {
@@ -36,6 +39,9 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     useEffect(() => {
         if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
             setApiKey(null);
+        } else {
+            fetchApiKey(transcriptModelConfig.provider);
+            setCloudModel(transcriptModelConfig.model);
         }
     }, [transcriptModelConfig.provider]);
 
@@ -50,15 +56,42 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             setApiKey(null);
         }
     };
-    const modelOptions = {
+    const modelOptions: Record<TranscriptModelProps['provider'], string[]> = {
         localWhisper: [], // Model selection handled by ModelManager component
         parakeet: [], // Model selection handled by ParakeetModelManager component
-        deepgram: ['nova-2-phonecall'],
+        deepgram: ['nova-3', 'nova-2'],
         elevenLabs: ['eleven_multilingual_v2'],
         groq: ['llama-3.3-70b-versatile'],
         openai: ['gpt-4o'],
     };
-    const requiresApiKey = transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
+    const requiresApiKey = uiProvider === 'deepgram' || uiProvider === 'elevenLabs' || uiProvider === 'openai' || uiProvider === 'groq';
+
+    const saveCloudConfig = async () => {
+        if (!apiKey?.trim()) {
+            toast.error('API key required', { description: 'Enter your API key before saving.' });
+            return;
+        }
+        const model = modelOptions[uiProvider].includes(cloudModel) ? cloudModel : modelOptions[uiProvider][0];
+        setIsSavingCloudConfig(true);
+        try {
+            await invoke('api_save_transcript_config', {
+                provider: uiProvider,
+                model,
+                apiKey: apiKey.trim(),
+            });
+            setTranscriptModelConfig({ ...transcriptModelConfig, provider: uiProvider, model, apiKey: apiKey.trim() });
+            setIsApiKeyLocked(true);
+            toast.success('Transcription settings saved');
+            if (onModelSelect) {
+                onModelSelect();
+            }
+        } catch (err) {
+            console.error('Error saving transcript config:', err);
+            toast.error('Failed to save transcription settings', { description: String(err) });
+        } finally {
+            setIsSavingCloudConfig(false);
+        }
+    };
 
     const handleInputClick = () => {
         if (isApiKeyLocked) {
@@ -114,6 +147,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                     setUiProvider(provider);
                                     if (provider !== 'localWhisper' && provider !== 'parakeet') {
                                         fetchApiKey(provider);
+                                        setCloudModel(modelOptions[provider][0]);
                                     }
                                 }}
                             >
@@ -123,8 +157,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 <SelectContent>
                                     <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
                                     <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
-                                    {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
-                                    <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
+                                    <SelectItem value="deepgram">☁️ Deepgram (Cloud - Real-time / Accurate)</SelectItem>
+                                    {/* <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
                                     <SelectItem value="groq">☁️ Groq</SelectItem>
                                     <SelectItem value="openai">☁️ OpenAI</SelectItem> */}
                                 </SelectContent>
@@ -132,11 +166,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
 
                             {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && (
                                 <Select
-                                    value={transcriptModelConfig.model}
-                                    onValueChange={(value) => {
-                                        const model = value as TranscriptModelProps['model'];
-                                        setTranscriptModelConfig({ ...transcriptModelConfig, provider: uiProvider, model });
-                                    }}
+                                    value={cloudModel}
+                                    onValueChange={(value) => setCloudModel(value)}
                                 >
                                     <SelectTrigger className='focus:ring-1 focus:ring-blue-500 focus:border-blue-500'>
                                         <SelectValue placeholder="Select model" />
@@ -216,6 +247,15 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                         {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                                     </Button>
                                 </div>
+                            </div>
+                            <div className="flex justify-end mt-3 mx-1">
+                                <Button
+                                    type="button"
+                                    onClick={saveCloudConfig}
+                                    disabled={isSavingCloudConfig}
+                                >
+                                    {isSavingCloudConfig ? 'Saving...' : 'Save'}
+                                </Button>
                             </div>
                         </div>
                     )}

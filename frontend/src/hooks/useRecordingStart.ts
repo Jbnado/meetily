@@ -9,6 +9,7 @@ import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import {
   getProviderCommands,
+  isCloudProvider,
   hasDownloadingModel,
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
@@ -82,6 +83,11 @@ export function useRecordingStart(
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
+      if (isCloudProvider(provider)) {
+        const apiKey = await invoke<string | null>('api_get_transcript_api_key', { provider });
+        return Boolean(apiKey?.trim());
+      }
+
       const commands = getProviderCommands(provider);
 
       if (commands) {

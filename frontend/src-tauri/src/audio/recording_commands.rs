@@ -846,6 +846,9 @@ pub async fn stop_recording<R: Runtime>(
     };
 
     match config.as_deref() {
+        Some("deepgram") => {
+            info!("☁️ Deepgram is a cloud provider, no local model to unload");
+        }
         Some("parakeet") => {
             info!("🦜 Unloading Parakeet model...");
             let engine_clone = {
