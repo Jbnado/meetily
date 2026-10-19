@@ -1,13 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { Sparkles, MessageCircleQuestion, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { Input } from '@/components/ui/input';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 
@@ -28,6 +27,7 @@ interface ConfigStatus {
   hasTypesafeKey: boolean;
   hasDeepgramKey: boolean;
   hasAnthropicKey: boolean;
+  hasSummaryAnthropicKey: boolean;
   running: boolean;
 }
 
@@ -64,15 +64,11 @@ export function AssistantPanel() {
   const [caption, setCaption] = useState('');
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [config, setConfig] = useState<ConfigStatus | null>(null);
-  const [typesafeKey, setTypesafeKey] = useState('');
 
-  const refreshConfig = useCallback(() => {
-    invoke<ConfigStatus>('assistant_get_config').then(setConfig).catch(console.error);
-  }, []);
-
+  // Re-read on every recording so changes made in Settings show up
   useEffect(() => {
-    refreshConfig();
-  }, [refreshConfig]);
+    invoke<ConfigStatus>('assistant_get_config').then(setConfig).catch(console.error);
+  }, [isRecording]);
 
   useEffect(() => {
     const unlisteners: Promise<UnlistenFn>[] = [
@@ -163,20 +159,19 @@ export function AssistantPanel() {
     }
   };
 
-  const saveTypesafeKey = async () => {
-    try {
-      await invoke('assistant_save_typesafe_key', { apiKey: typesafeKey });
-      setTypesafeKey('');
-      refreshConfig();
-      toast.success('Chave da TypeSafe salva');
-    } catch (error) {
-      toast.error('Falha ao salvar a chave', { description: String(error) });
-    }
-  };
-
   if (!isRecording && answers.length === 0) {
     return null;
   }
+
+  const setupHint = !config
+    ? null
+    : !config.hasDeepgramKey
+      ? 'Falta a chave do Deepgram para ligar o assistente.'
+      : !config.hasAnthropicKey && !config.hasSummaryAnthropicKey
+        ? 'Falta a chave do Claude para responder.'
+        : !config.hasTypesafeKey
+          ? 'Sem a chave do Jev, só o Responder agora funciona.'
+          : null;
 
   const busy = state === 'connecting' || state === 'waiting_audio';
 
@@ -215,25 +210,7 @@ export function AssistantPanel() {
 
         {statusMessage && <p className="text-xs text-amber-700">{statusMessage}</p>}
 
-        {config && !config.hasTypesafeKey && (
-          <div className="space-y-2">
-            <p className="text-xs text-gray-500">
-              Sem chave da TypeSafe, a detecção automática fica desligada.
-            </p>
-            <div className="flex gap-2">
-              <Input
-                type="password"
-                placeholder="Chave da TypeSafe"
-                value={typesafeKey}
-                onChange={e => setTypesafeKey(e.target.value)}
-                className="h-8 text-xs"
-              />
-              <Button size="sm" onClick={saveTypesafeKey} disabled={!typesafeKey.trim()}>
-                Salvar
-              </Button>
-            </div>
-          </div>
-        )}
+        {setupHint && <p className="text-xs text-gray-500">{setupHint} Veja em Configurações &gt; Assistente.</p>}
 
         {enabled && caption && (
           <p className="text-xs text-gray-500 italic line-clamp-3" title="Transcrição ao vivo">

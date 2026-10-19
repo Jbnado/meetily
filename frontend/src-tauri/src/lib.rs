@@ -727,7 +727,7 @@ pub fn run() {
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
             assistant::assistant_get_config,
-            assistant::assistant_save_typesafe_key,
+            assistant::assistant_save_config,
             assistant::assistant_start,
             assistant::assistant_stop,
             assistant::assistant_answer_now,

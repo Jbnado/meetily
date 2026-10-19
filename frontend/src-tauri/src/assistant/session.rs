@@ -38,7 +38,7 @@ pub enum Command {
 
 pub struct SessionConfig {
     pub deepgram_key: String,
-    pub anthropic_key: String,
+    pub answer: claude::AnswerApi,
     pub typesafe_key: Option<String>,
     pub language: String,
 }
@@ -292,7 +292,7 @@ impl<R: Runtime> Session<R> {
         spawn_answer(
             self.app.clone(),
             self.http.clone(),
-            self.config.anthropic_key.clone(),
+            self.config.answer.clone(),
             id,
             question,
             claude::user_prompt(&context, None),
@@ -321,7 +321,7 @@ impl<R: Runtime> Session<R> {
         self.answer_task = Some(spawn_answer(
             self.app.clone(),
             self.http.clone(),
-            self.config.anthropic_key.clone(),
+            self.config.answer.clone(),
             id,
             question,
             prompt,
@@ -336,7 +336,7 @@ impl<R: Runtime> Session<R> {
 pub fn spawn_answer<R: Runtime>(
     app: AppHandle<R>,
     http: reqwest::Client,
-    api_key: String,
+    api: claude::AnswerApi,
     id: u64,
     question: String,
     prompt: String,
@@ -351,7 +351,7 @@ pub fn spawn_answer<R: Runtime>(
             AnswerStartEvent { id, question, source, before_end, check },
         );
         let mut first_token_ms = None;
-        let result = claude::stream_answer(&http, &api_key, prompt, |text| {
+        let result = claude::stream_answer(&http, &api, prompt, |text| {
             first_token_ms.get_or_insert_with(|| started.elapsed().as_millis());
             let _ = app.emit("assistant-answer-delta", AnswerDeltaEvent { id, text: text.to_string() });
         })
@@ -360,7 +360,10 @@ pub fn spawn_answer<R: Runtime>(
         if let Err(e) = &result {
             warn!("Assistant answer {} failed: {}", id, e);
         } else {
-            info!("Assistant answer {} ({}): first token {:?}ms, total {}ms", id, source, first_token_ms, total_ms);
+            info!(
+                "Assistant answer {} ({}, {}): first token {:?}ms, total {}ms",
+                id, source, api.model, first_token_ms, total_ms
+            );
         }
         let _ = app.emit(
             "assistant-answer-done",

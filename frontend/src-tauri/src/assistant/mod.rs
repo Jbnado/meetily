@@ -41,7 +41,17 @@ pub fn push_audio(samples: &[f32], sample_rate: u32) {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssistantFileConfig {
+    /// TypeSafe key for Jev, which flags questions in the live transcript
     typesafe_api_key: Option<String>,
+    /// Anthropic key for live answers; falls back to the Claude summary key when unset
+    anthropic_api_key: Option<String>,
+    /// Claude model for live answers (see `claude::ANSWER_MODELS`)
+    answer_model: Option<String>,
+}
+
+fn save_file_config<R: Runtime>(app: &AppHandle<R>, config: &AssistantFileConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    std::fs::write(config_path(app)?, json).map_err(|e| format!("Failed to save assistant config: {}", e))
 }
 
 fn config_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
@@ -63,8 +73,8 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// Anthropic key: the Claude summary key, or the Custom OpenAI key when it points at Anthropic
-async fn anthropic_key(state: &AppState) -> Option<String> {
+/// Summary's Anthropic key: the Claude provider key, or the Custom OpenAI key when it points at Anthropic
+async fn summary_anthropic_key(state: &AppState) -> Option<String> {
     let pool = state.db_manager.pool();
     if let Some(key) = non_empty(SettingsRepository::get_api_key(pool, "claude").await.ok().flatten()) {
         return Some(key);
@@ -75,12 +85,37 @@ async fn anthropic_key(state: &AppState) -> Option<String> {
     }
 }
 
+fn answer_model(config: &AssistantFileConfig) -> String {
+    config
+        .answer_model
+        .clone()
+        .filter(|m| claude::ANSWER_MODELS.contains(&m.as_str()))
+        .unwrap_or_else(|| claude::DEFAULT_ANSWER_MODEL.to_string())
+}
+
+/// Live answer API: the assistant's own key, else the summary's Anthropic key
+async fn answer_api<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<claude::AnswerApi, String> {
+    let config = load_file_config(app);
+    let api_key = match non_empty(config.anthropic_api_key.clone()) {
+        Some(key) => key,
+        None => summary_anthropic_key(state)
+            .await
+            .ok_or("Configure a chave do Claude em Configurações > Assistente")?,
+    };
+    Ok(claude::AnswerApi { api_key, model: answer_model(&config) })
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantConfigStatus {
     has_typesafe_key: bool,
     has_deepgram_key: bool,
+    /// The assistant has its own Anthropic key
     has_anthropic_key: bool,
+    /// No own key needed: the summary's Anthropic key can be used instead
+    has_summary_anthropic_key: bool,
+    answer_model: String,
+    answer_models: Vec<String>,
     running: bool,
 }
 
@@ -93,21 +128,40 @@ pub async fn assistant_get_config<R: Runtime>(
         .await
         .ok()
         .flatten();
+    let config = load_file_config(&app);
     Ok(AssistantConfigStatus {
-        has_typesafe_key: non_empty(load_file_config(&app).typesafe_api_key).is_some(),
+        has_typesafe_key: non_empty(config.typesafe_api_key.clone()).is_some(),
         has_deepgram_key: non_empty(deepgram).is_some(),
-        has_anthropic_key: anthropic_key(&state).await.is_some(),
+        has_anthropic_key: non_empty(config.anthropic_api_key.clone()).is_some(),
+        has_summary_anthropic_key: summary_anthropic_key(&state).await.is_some(),
+        answer_model: answer_model(&config),
+        answer_models: claude::ANSWER_MODELS.iter().map(|m| m.to_string()).collect(),
         running: ACTIVE.load(Ordering::Relaxed),
     })
 }
 
+/// Update assistant settings. Omitted fields are kept; an empty key removes it.
 #[tauri::command]
-pub async fn assistant_save_typesafe_key<R: Runtime>(app: AppHandle<R>, api_key: String) -> Result<(), String> {
-    let path = config_path(&app)?;
+pub async fn assistant_save_config<R: Runtime>(
+    app: AppHandle<R>,
+    typesafe_api_key: Option<String>,
+    anthropic_api_key: Option<String>,
+    answer_model: Option<String>,
+) -> Result<(), String> {
     let mut config = load_file_config(&app);
-    config.typesafe_api_key = non_empty(Some(api_key));
-    let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("Failed to save assistant config: {}", e))
+    if let Some(key) = typesafe_api_key {
+        config.typesafe_api_key = non_empty(Some(key));
+    }
+    if let Some(key) = anthropic_api_key {
+        config.anthropic_api_key = non_empty(Some(key));
+    }
+    if let Some(model) = answer_model {
+        if !claude::ANSWER_MODELS.contains(&model.as_str()) {
+            return Err(format!("Modelo não suportado: {}", model));
+        }
+        config.answer_model = Some(model);
+    }
+    save_file_config(&app, &config)
 }
 
 #[tauri::command]
@@ -123,10 +177,8 @@ pub async fn assistant_start<R: Runtime>(
             .await
             .map_err(|e| e.to_string())?,
     )
-    .ok_or("Configure a chave do Deepgram em Transcript Settings")?;
-    let anthropic_key = anthropic_key(&state)
-        .await
-        .ok_or("Configure uma chave do Claude (Anthropic) nas configurações de resumo")?;
+    .ok_or("Configure a chave do Deepgram em Configurações > Transcription")?;
+    let answer = answer_api(&app, &state).await?;
     let typesafe_key = non_empty(load_file_config(&app).typesafe_api_key);
     let language = deepgram_language(crate::get_language_preference_internal().as_deref());
 
@@ -136,8 +188,13 @@ pub async fn assistant_start<R: Runtime>(
     *COMMANDS.lock().map_err(|e| e.to_string())? = Some(command_tx);
     ACTIVE.store(true, Ordering::Relaxed);
 
-    info!("Assistant: starting (language={}, jev={})", language, typesafe_key.is_some());
-    let config = SessionConfig { deepgram_key, anthropic_key, typesafe_key, language };
+    info!(
+        "Assistant: starting (language={}, jev={}, model={})",
+        language,
+        typesafe_key.is_some(),
+        answer.model
+    );
+    let config = SessionConfig { deepgram_key, answer, typesafe_key, language };
     tauri::async_runtime::spawn(async move {
         session::run(app, config, audio_rx, command_rx).await;
         ACTIVE.store(false, Ordering::Relaxed);
@@ -178,15 +235,13 @@ pub async fn assistant_answer_now<R: Runtime>(
     }
 
     let context = non_empty(context).ok_or("Ainda não há transcrição para responder")?;
-    let anthropic_key = anthropic_key(&state)
-        .await
-        .ok_or("Configure uma chave do Claude (Anthropic) nas configurações de resumo")?;
+    let answer = answer_api(&app, &state).await?;
     let question = context.lines().last().unwrap_or_default().to_string();
     let id = next_answer_id();
     session::spawn_answer(
         app,
         reqwest::Client::new(),
-        anthropic_key,
+        answer,
         id,
         question,
         claude::user_prompt(&context, None),
