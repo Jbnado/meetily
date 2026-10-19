@@ -37,6 +37,7 @@ pub(crate) use perf_trace;
 // Declare audio module
 pub mod analytics;
 pub mod api;
+pub mod assistant;
 pub mod audio;
 pub mod config;
 pub mod console_utils;
@@ -725,6 +726,11 @@ pub fn run() {
             api::api_get_transcript_config,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
+            assistant::assistant_get_config,
+            assistant::assistant_save_typesafe_key,
+            assistant::assistant_start,
+            assistant::assistant_stop,
+            assistant::assistant_answer_now,
             api::api_delete_meeting,
             api::api_get_meeting,
             api::api_get_meeting_metadata,

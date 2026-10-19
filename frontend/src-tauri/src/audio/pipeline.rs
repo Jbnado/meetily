@@ -865,6 +865,9 @@ impl AudioPipeline {
                             // Previous 2x gain was causing excessive limiting/distortion
                             let mixed_with_gain = mixed_clean;
 
+                            // Live assistant gets its own copy of the mixed audio (no-op when off)
+                            crate::assistant::push_audio(&mixed_with_gain, self.sample_rate);
+
                             // STEP 3: Send mixed audio for transcription (VAD + Whisper)
                             match self.vad_processor.process_audio(&mixed_with_gain) {
                                 Ok(speech_segments) => {
