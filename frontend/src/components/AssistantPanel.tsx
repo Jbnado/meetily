@@ -19,7 +19,8 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
  */
 
 const MAX_ANSWERS = 10;
-const CONTEXT_TRANSCRIPTS = 40;
+// Roughly a 1h meeting; Claude answers from anything said in it
+const CONTEXT_TRANSCRIPTS = 600;
 
 type AssistantState = 'off' | 'waiting_audio' | 'connecting' | 'listening' | 'error';
 

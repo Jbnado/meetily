@@ -31,13 +31,24 @@ fn thinking_off(model: &str) -> serde_json::Value {
         json!({"type": "disabled"})
     }
 }
-const MAX_TOKENS: u32 = 400;
+/// Three short sentences fit well under this; a cap keeps a rambling answer cheap
+const MAX_TOKENS: u32 = 200;
 
-const SYSTEM_PROMPT: &str = "Você é um assistente ao vivo numa reunião de trabalho. \
-Quem lê suas respostas é o usuário, que vai falar a resposta na reunião. \
-Responda em português do Brasil, direto ao ponto, em no máximo 3 frases curtas. \
-A transcrição é automática e pode ter erros ou cortes; interprete pelo contexto. \
-Se faltar informação para responder, diga em uma frase o que seria preciso saber.";
+/// Claude replies with exactly this when there is nothing worth answering; the
+/// session drops the answer instead of showing it
+pub const SKIP_MARKER: &str = "SEM_PERGUNTA";
+
+const SYSTEM_PROMPT: &str = "Você sopra respostas para o usuário durante uma reunião de trabalho ao vivo. \
+Ele lê sua resposta e fala na hora, então escreva só o conteúdo da resposta, como se fosse ele falando: \
+em português do Brasil, direto, no máximo 3 frases curtas, com a informação concreta (nome, número, recomendação, passo).\n\n\
+A conversa vem de transcrição automática e tem erros, palavras trocadas e trechos em outro idioma por engano. \
+Deduza a pergunta mais provável pelo contexto e responda a ela com segurança. \
+Se a pergunta for sobre algo desta reunião (valor, nome, data, decisão), use o que foi dito na transcrição. Nunca:\n\
+- comente a transcrição, a pergunta ou se ela está confusa;\n\
+- repita ou reformule a pergunta (\"a pergunta é...\");\n\
+- diga que não tem certeza, que não consegue confirmar ou que precisa de mais contexto.\n\n\
+Se não houver pergunta ou dúvida real a responder (conversa solta, teste, comentário, \
+pedaço sem sentido), responda exatamente SEM_PERGUNTA e nada mais.";
 
 #[derive(Debug, Deserialize)]
 struct StreamData {
@@ -63,11 +74,11 @@ struct StreamError {
 pub fn user_prompt(context: &str, question: Option<&str>) -> String {
     match question {
         Some(question) => format!(
-            "Conversa recente:\n{}\n\nPergunta detectada (pode estar incompleta):\n{}",
+            "Transcrição da reunião até agora:\n{}\n\nÚltima fala (pode estar incompleta):\n{}\n\nResponda à pergunta dessa fala.",
             context, question
         ),
         None => format!(
-            "Conversa recente:\n{}\n\nResponda à pergunta ou dúvida mais recente dessa conversa.",
+            "Transcrição da reunião até agora:\n{}\n\nResponda à pergunta ou dúvida mais recente dessa conversa.",
             context
         ),
     }
@@ -99,6 +110,26 @@ fn handle_data(data: &str, on_text: &mut impl FnMut(&str)) -> Result<bool, Strin
             .map(|e| e.message)
             .unwrap_or_else(|| "Claude stream error".to_string())),
         _ => Ok(false),
+    }
+}
+
+/// What the start of an answer says about skipping it
+#[derive(Debug, PartialEq)]
+pub enum Opening {
+    /// Too little text yet to tell
+    Undecided,
+    Skip,
+    Answer,
+}
+
+pub fn opening(text: &str) -> Opening {
+    let text = text.trim_start();
+    if text.starts_with(SKIP_MARKER) {
+        Opening::Skip
+    } else if text.is_empty() || SKIP_MARKER.starts_with(text) {
+        Opening::Undecided
+    } else {
+        Opening::Answer
     }
 }
 
@@ -163,6 +194,15 @@ mod tests {
         assert_eq!(handle_data(r#"{"type":"ping"}"#, &mut push), Ok(false));
         assert_eq!(handle_data(r#"{"type":"message_stop"}"#, &mut push), Ok(true));
         assert_eq!(text, "Olá");
+    }
+
+    #[test]
+    fn tells_skips_from_answers_early() {
+        assert_eq!(opening(""), Opening::Undecided);
+        assert_eq!(opening(" SEM_"), Opening::Undecided);
+        assert_eq!(opening("SEM_PERGUNTA"), Opening::Skip);
+        assert_eq!(opening("Sem dúvida, use o Opus."), Opening::Answer);
+        assert_eq!(opening("Use o Opus 5.5."), Opening::Answer);
     }
 
     #[test]

@@ -21,6 +21,9 @@ const DEEPGRAM_MODEL: &str = "nova-3";
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const HISTORY_UTTERANCES: usize = 30;
+/// Claude sees the whole meeting so it can answer from something said long ago.
+/// About 2h of speech; past that the oldest part is dropped.
+const MEETING_MAX_CHARS: usize = 120_000;
 /// Partial utterances shorter than this rarely carry a judgeable question
 const MIN_WORDS_TO_CHECK: usize = 4;
 /// Before the speaker finishes, only answer when Jev is confident on both judgments
@@ -102,7 +105,11 @@ pub fn needs_reanswer(answered: &str, final_text: &str) -> bool {
 /// Rolling transcript built from Deepgram interim/final results
 #[derive(Default)]
 pub struct LiveTranscript {
+    /// Recent utterances, the context Jev judges each utterance in
     history: VecDeque<String>,
+    /// Every utterance of the session, for Claude
+    meeting: VecDeque<String>,
+    meeting_chars: usize,
     finals: String,
     interim: String,
     utterance_id: u64,
@@ -122,6 +129,10 @@ impl LiveTranscript {
 
     pub fn context(&self) -> String {
         self.history.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn meeting(&self) -> String {
+        self.meeting.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     fn set_interim(&mut self, text: String) {
@@ -152,6 +163,14 @@ impl LiveTranscript {
         self.history.push_back(text.clone());
         while self.history.len() > HISTORY_UTTERANCES {
             self.history.pop_front();
+        }
+        self.meeting_chars += text.len();
+        self.meeting.push_back(text.clone());
+        while self.meeting_chars > MEETING_MAX_CHARS {
+            match self.meeting.pop_front() {
+                Some(old) => self.meeting_chars -= old.len(),
+                None => break,
+            }
         }
         Some((id, text))
     }
@@ -274,7 +293,7 @@ impl<R: Runtime> Session<R> {
 
     fn answer_now(&mut self) {
         let current = self.transcript.current();
-        let mut context = self.transcript.context();
+        let mut context = self.transcript.meeting();
         if !current.is_empty() {
             context.push('\n');
             context.push_str(&current);
@@ -317,7 +336,7 @@ impl<R: Runtime> Session<R> {
         }
         self.answered = Some((utterance_id, question.clone()));
         let id = super::next_answer_id();
-        let prompt = claude::user_prompt(&self.transcript.context(), Some(&question));
+        let prompt = claude::user_prompt(&self.transcript.meeting(), Some(&question));
         self.answer_task = Some(spawn_answer(
             self.app.clone(),
             self.http.clone(),
@@ -346,19 +365,57 @@ pub fn spawn_answer<R: Runtime>(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let started = Instant::now();
-        let _ = app.emit(
-            "assistant-answer-start",
-            AnswerStartEvent { id, question, source, before_end, check },
-        );
+        // The card only shows up once the answer is known not to be a skip, so
+        // non-questions never flash on screen
+        let mut start = Some(AnswerStartEvent { id, question, source, before_end, check });
+        let mut opening = String::new();
+        let mut skipped = false;
         let mut first_token_ms = None;
         let result = claude::stream_answer(&http, &api, prompt, |text| {
+            if skipped {
+                return;
+            }
+            let text = if let Some(event) = start.take() {
+                opening.push_str(text);
+                match claude::opening(&opening) {
+                    claude::Opening::Undecided => {
+                        start = Some(event);
+                        return;
+                    }
+                    claude::Opening::Skip => {
+                        skipped = true;
+                        return;
+                    }
+                    claude::Opening::Answer => {
+                        let _ = app.emit("assistant-answer-start", event);
+                        opening.as_str()
+                    }
+                }
+            } else {
+                text
+            };
             first_token_ms.get_or_insert_with(|| started.elapsed().as_millis());
             let _ = app.emit("assistant-answer-delta", AnswerDeltaEvent { id, text: text.to_string() });
         })
         .await;
         let total_ms = started.elapsed().as_millis();
+        // Nothing worth answering. A click on Responder agora still gets a word back.
+        if (result.is_ok() && start.is_some()) || skipped {
+            info!("Assistant answer {} ({}): no question to answer, skipped", id, source);
+            if source != "manual" {
+                return;
+            }
+            if let Some(event) = start.take() {
+                let _ = app.emit("assistant-answer-start", event);
+            }
+            let text = "Não encontrei uma pergunta para responder.".to_string();
+            let _ = app.emit("assistant-answer-delta", AnswerDeltaEvent { id, text });
+        }
         if let Err(e) = &result {
             warn!("Assistant answer {} failed: {}", id, e);
+            if let Some(event) = start.take() {
+                let _ = app.emit("assistant-answer-start", event);
+            }
         } else {
             info!(
                 "Assistant answer {} ({}, {}): first token {:?}ms, total {}ms",

@@ -43,10 +43,13 @@ fn request_body(recent_transcript: &str, current_utterance: &str) -> serde_json:
         "questions": {
             "is_question": {
                 "type": "noul",
-                "instructions": "In this live work meeting transcript (Brazilian Portuguese, may be unfinished), is `current_utterance` a question, doubt, or request for information that someone in the meeting is expected to answer?",
+                // Every true here costs a Claude call, so only questions it can answer
+                // pass. Measured on a real call plus extra cases: 2/34 wrong vs 9/27
+                // with a plain "is it a question?" criteria.
+                "instructions": "`current_utterance` comes from a live work meeting in Brazilian Portuguese, transcribed automatically (it may be unfinished or garbled). The user has an assistant that whispers short answers, and it can see the whole meeting transcript. Should the assistant answer `current_utterance`?",
                 "criteria": {
-                    "true": "It asks something, expresses a doubt, or requests an explanation or opinion.",
-                    "false": "It is a statement, an instruction, small talk, filler, or a rhetorical tag like \"né?\" that does not ask for an answer."
+                    "true": "It asks for information the assistant could know: a knowledge question (technical, factual, how-to, comparison or recommendation), or a question about facts, numbers, names, dates or decisions of this meeting or the subject being discussed.",
+                    "false": "Anything else: statements, comments, reactions, instructions or requests to act (\"faz essa pergunta aí\", \"compartilha a tela\"), greetings and small talk (\"tudo bem?\", \"tá me ouvindo?\"), scheduling, asking someone what they want, prefer or decide, questions about a person's own work, status or plans, rhetorical tags like \"né?\", comments about the assistant, recording or transcription, and text that is garbled, meaningless or in another language."
                 }
             },
             "answerable_now": {
