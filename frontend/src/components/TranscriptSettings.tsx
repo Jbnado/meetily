@@ -8,6 +8,8 @@ import { Label } from './ui/label';
 import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
+import { LanguageSelection } from './LanguageSelection';
+import { useConfig } from '@/contexts/ConfigContext';
 
 
 export interface TranscriptModelProps {
@@ -28,6 +30,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+    const { selectedLanguage, setSelectedLanguage } = useConfig();
     const [cloudModel, setCloudModel] = useState<string>(transcriptModelConfig.model);
     const [isSavingCloudConfig, setIsSavingCloudConfig] = useState<boolean>(false);
 
@@ -203,6 +206,16 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         </div>
                     )}
 
+
+                    {uiProvider === 'deepgram' && (
+                        <div className="mx-1">
+                            <LanguageSelection
+                                selectedLanguage={selectedLanguage}
+                                onLanguageChange={setSelectedLanguage}
+                                provider="deepgram"
+                            />
+                        </div>
+                    )}
 
                     {requiresApiKey && (
                         <div>
