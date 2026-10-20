@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { speakerPrefix } from '@/lib/speaker';
 
 /**
  * AssistantPanel Component
@@ -151,7 +152,7 @@ export function AssistantPanel() {
   const answerNow = async () => {
     const context = transcripts
       .slice(-CONTEXT_TRANSCRIPTS)
-      .map(t => t.text)
+      .map(t => speakerPrefix(t.speaker) + t.text)
       .join('\n');
     try {
       await invoke('assistant_answer_now', { context });

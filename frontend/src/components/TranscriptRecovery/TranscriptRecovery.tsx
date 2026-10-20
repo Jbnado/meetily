@@ -21,6 +21,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { cn } from '@/lib/utils';
+import { speakerLabel, toSpeaker } from '@/lib/speaker';
 
 interface TranscriptRecoveryProps {
   isOpen: boolean;
@@ -235,9 +236,16 @@ export function TranscriptRecovery({
                             }
                           };
 
+                          const speaker = speakerLabel(toSpeaker(transcript.speaker));
+
                           return (
                             <div key={index} className="text-sm">
                               <span className="text-muted-foreground">[{getTimestamp()}]</span>{' '}
+                              {speaker && (
+                                <span className={`text-xs font-medium ${transcript.speaker === 'me' ? 'text-blue-600' : 'text-gray-500'}`}>
+                                  {speaker}:{' '}
+                                </span>
+                              )}
                               <span>{transcript.text}</span>
                             </div>
                           );

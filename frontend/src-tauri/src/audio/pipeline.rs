@@ -163,6 +163,58 @@ impl AudioMixerRingBuffer {
 
 }
 
+/// Who speaks in a VAD segment, judged from the mic and system levels before mixing.
+/// In a call your voice comes in on the microphone and everyone else's on system
+/// audio. This cannot tell people in the same room apart: they all reach the mic.
+struct SpeakerTracker {
+    /// Per mixed window: (start and end in ms on the VAD timeline, mic energy, system energy)
+    windows: VecDeque<(f64, f64, f64, f64)>,
+    elapsed_ms: f64,
+    sample_rate: f64,
+}
+
+/// Keeps a minute of windows; segments are bounded well below that
+const SPEAKER_HISTORY_MS: f64 = 60_000.0;
+/// System audio must carry this much more energy than the mic for a segment to be
+/// "others". Above 1 because, on speakers instead of headphones, the mic also picks
+/// up the call.
+const OTHERS_MIN_ENERGY_RATIO: f64 = 2.0;
+
+impl SpeakerTracker {
+    fn new(sample_rate: u32) -> Self {
+        Self { windows: VecDeque::new(), elapsed_ms: 0.0, sample_rate: sample_rate as f64 }
+    }
+
+    fn push(&mut self, mic: &[f32], sys: &[f32]) {
+        let energy = |s: &[f32]| s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+        let start_ms = self.elapsed_ms;
+        self.elapsed_ms += mic.len().max(sys.len()) as f64 * 1000.0 / self.sample_rate;
+        self.windows.push_back((start_ms, self.elapsed_ms, energy(mic), energy(sys)));
+        while self.windows.front().is_some_and(|w| w.1 < self.elapsed_ms - SPEAKER_HISTORY_MS) {
+            self.windows.pop_front();
+        }
+    }
+
+    /// Microphone ("me") or System ("others") for the segment between the two times
+    fn speaker(&self, start_ms: f64, end_ms: f64) -> DeviceType {
+        let (mic, sys) = self
+            .windows
+            .iter()
+            .filter(|w| w.1 > start_ms && w.0 < end_ms)
+            .fold((0.0, 0.0), |(m, s), w| (m + w.2, s + w.3));
+        let speaker = if sys > mic * OTHERS_MIN_ENERGY_RATIO { DeviceType::System } else { DeviceType::Microphone };
+        info!(
+            "Speaker for {:.0}-{:.0}ms: {:?} (mic {:.1} dB, system {:.1} dB)",
+            start_ms,
+            end_ms,
+            speaker,
+            10.0 * mic.max(1e-12).log10(),
+            10.0 * sys.max(1e-12).log10()
+        );
+        speaker
+    }
+}
+
 /// Simple audio mixer without aggressive ducking
 /// Combines mic + system audio with basic clipping prevention
 struct ProfessionalAudioMixer;
@@ -712,6 +764,7 @@ pub struct AudioPipeline {
     metrics_batcher: Option<AudioMetricsBatcher>,
     // PROFESSIONAL AUDIO MIXING: Ring buffer + RMS-based mixer
     ring_buffer: AudioMixerRingBuffer,
+    speakers: SpeakerTracker,
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
@@ -792,6 +845,7 @@ impl AudioPipeline {
             metrics_batcher: Some(AudioMetricsBatcher::new()),
             // Initialize professional audio mixing
             ring_buffer,
+            speakers: SpeakerTracker::new(sample_rate),
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
         })
@@ -858,6 +912,7 @@ impl AudioPipeline {
                         if let Some((mic_window, sys_window)) = self.ring_buffer.extract_window() {
                             // Simple mixing without aggressive ducking
                             let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
+                            self.speakers.push(&mic_window, &sys_window);
 
                             // NO POST-GAIN NEEDED: Microphone already normalized by EBU R128 to -23 LUFS
                             // This is broadcast-standard loudness (Netflix/YouTube/Spotify level)
@@ -883,7 +938,8 @@ impl AudioPipeline {
                                                 sample_rate: 16000,
                                                 timestamp: segment.start_timestamp_ms / 1000.0,
                                                 chunk_id: self.chunk_id_counter,
-                                                device_type: DeviceType::Microphone,  // Mixed audio
+                                                // Mixed audio; the type says who mostly spoke
+                                                device_type: self.speakers.speaker(segment.start_timestamp_ms, segment.end_timestamp_ms),
                                             };
 
                                             if let Err(e) = self.transcription_sender.send(transcription_chunk) {
@@ -953,7 +1009,7 @@ impl AudioPipeline {
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
+                            device_type: self.speakers.speaker(segment.start_timestamp_ms, segment.end_timestamp_ms),
                         };
 
                         if let Err(e) = self.transcription_sender.send(transcription_chunk) {
@@ -1124,5 +1180,25 @@ mod tests {
         // uninterrupted speech. Batch import/retranscription use 2000ms.
         // See #679 and #756.
         assert_eq!(VAD_REDEMPTION_TIME_MS, 500);
+    }
+
+    #[test]
+    fn test_speaker_tracker_labels_segments_by_source() {
+        // 50ms windows at 48kHz: 1s of you talking, then 1s of the call with
+        // its echo leaking into the mic
+        let mut tracker = SpeakerTracker::new(48000);
+        let silence = vec![0.0; 2400];
+        let voice = vec![0.3; 2400];
+        let echo = vec![0.1; 2400];
+        for _ in 0..20 {
+            tracker.push(&voice, &silence);
+        }
+        for _ in 0..20 {
+            tracker.push(&echo, &voice);
+        }
+        assert_eq!(tracker.speaker(0.0, 1000.0), DeviceType::Microphone);
+        assert_eq!(tracker.speaker(1000.0, 2000.0), DeviceType::System);
+        // Mostly the call
+        assert_eq!(tracker.speaker(800.0, 2000.0), DeviceType::System);
     }
 }

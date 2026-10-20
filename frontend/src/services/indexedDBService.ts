@@ -26,6 +26,7 @@ export interface StoredTranscript {
   audio_start_time?: number;  // Recording-relative start time in seconds
   audio_end_time?: number;    // Recording-relative end time in seconds
   duration?: number;          // Duration in seconds
+  speaker?: 'me' | 'others' | null; // Who spoke: microphone ('me') or system audio ('others')
   [key: string]: any;         // Allow additional fields from TranscriptUpdate
 }
 

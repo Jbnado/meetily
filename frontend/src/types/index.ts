@@ -4,6 +4,8 @@ export interface Message {
   timestamp: string;
 }
 
+export type TranscriptSpeaker = 'me' | 'others';
+
 export interface Transcript {
   id: string;
   text: string;
@@ -16,6 +18,7 @@ export interface Transcript {
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
+  speaker?: TranscriptSpeaker | null; // Who spoke: 'me' (microphone) or 'others' (system audio)
 }
 
 export interface TranscriptUpdate {
@@ -30,6 +33,7 @@ export interface TranscriptUpdate {
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
+  speaker?: TranscriptSpeaker | null;
 }
 
 export interface Block {
@@ -141,4 +145,5 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  speaker?: TranscriptSpeaker | null;
 }

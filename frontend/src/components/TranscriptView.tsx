@@ -1,6 +1,7 @@
 'use client';
 
 import { Transcript } from '@/types';
+import { speakerLabel } from '@/lib/speaker';
 import { useEffect, useRef, useState } from 'react';
 import { ConfidenceIndicator } from './ConfidenceIndicator';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
@@ -273,6 +274,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
         const sizerText = cleanStopWords(isStreaming ? streamingTranscript.fullText : transcript.text)
           || (originalWasEmpty && !isStreaming ? '[Silence]' : '');
 
+        const label = speakerLabel(transcript.speaker);
+        const speakerTag = label ? (
+          <span className={`text-xs font-medium mr-1.5 ${transcript.speaker === 'me' ? 'text-blue-600' : 'text-gray-500'}`}>
+            {label}
+          </span>
+        ) : null;
+
         return (
           <motion.div
             key={transcript.id ? `${transcript.id}-${index}` : `transcript-${index}`}
@@ -310,10 +318,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
                   <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                     <div className="relative">
                       <p className="text-base text-gray-800 leading-relaxed" style={{ visibility: 'hidden' }}>
-                        {sizerText}
+                        {speakerTag}{sizerText}
                       </p>
                       <p className="text-base text-gray-800 leading-relaxed absolute top-0 left-0">
-                        {displayText}
+                        {speakerTag}{displayText}
                       </p>
                     </div>
                   </div>
@@ -321,10 +329,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
                   // Regular transcript - simple text
                   <div className="relative">
                     <p className="text-base text-gray-800 leading-relaxed" style={{ visibility: 'hidden' }}>
-                      {sizerText}
+                      {speakerTag}{sizerText}
                     </p>
                     <p className="text-base text-gray-800 leading-relaxed absolute top-0 left-0">
-                      {displayText}
+                      {speakerTag}{displayText}
                     </p>
                   </div>
                 )}
