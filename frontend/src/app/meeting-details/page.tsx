@@ -6,6 +6,8 @@ import PageContent from "./page-content";
 import { useRouter, useSearchParams } from "next/navigation";
 import Analytics from "@/lib/analytics";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { RETRANSCRIPTION_COMPLETE_EVENT } from "@/lib/record-only";
 import { LoaderIcon } from "lucide-react";
 import { useConfig } from "@/contexts/ConfigContext";
 import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
@@ -161,6 +163,24 @@ function MeetingDetailsContent() {
     // This function is kept for compatibility with onMeetingUpdated callback
     console.log('fetchMeetingDetails called - pagination hook will handle refetch');
   }, [meetingId]);
+
+  // A transcript that arrives after the recording (record-only mode) replaces the one shown
+  useEffect(() => {
+    if (!meetingId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ meeting_id: string }>(RETRANSCRIPTION_COMPLETE_EVENT, (event) => {
+      if (event.payload.meeting_id === meetingId) {
+        void refetch();
+      }
+    }).then((stop) => {
+      if (cancelled) stop(); else unlisten = stop;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [meetingId, refetch]);
 
   // Reset states when meetingId changes (prevent race conditions)
   useEffect(() => {

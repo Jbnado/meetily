@@ -5,6 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Input } from './ui/input';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
+import { Switch } from './ui/switch';
 import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
@@ -30,7 +31,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
-    const { selectedLanguage, setSelectedLanguage } = useConfig();
+    const { selectedLanguage, setSelectedLanguage, recordOnly, setRecordOnly } = useConfig();
     const [cloudModel, setCloudModel] = useState<string>(transcriptModelConfig.model);
     const [isSavingCloudConfig, setIsSavingCloudConfig] = useState<boolean>(false);
 
@@ -213,6 +214,26 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 selectedLanguage={selectedLanguage}
                                 onLanguageChange={setSelectedLanguage}
                                 provider="deepgram"
+                            />
+                        </div>
+                    )}
+
+                    {uiProvider === 'deepgram' && (
+                        <div className="mx-1 flex items-start justify-between gap-4 rounded-md border border-gray-200 p-3">
+                            <div>
+                                <Label htmlFor="record-only-mode" className="block text-sm font-medium text-gray-700">
+                                    Record only, transcribe at the end
+                                </Label>
+                                <p className="mt-1 text-xs text-gray-500">
+                                    Nothing is transcribed during the meeting. When you stop, the whole recording
+                                    goes to Deepgram at once, which is more accurate and tells the voices apart.
+                                    There is no live transcript while this is on.
+                                </p>
+                            </div>
+                            <Switch
+                                id="record-only-mode"
+                                checked={recordOnly}
+                                onCheckedChange={setRecordOnly}
                             />
                         </div>
                     )}

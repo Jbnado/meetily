@@ -129,6 +129,7 @@ fn finalize_recording_start() {
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
+    super::record_only::spans().reset(); // the spans belong to one recording
 }
 
 // Global recording manager and transcription task to keep them alive during recording
@@ -1270,6 +1271,12 @@ async fn stop_recording_for_session<R: Runtime>(
         folder_path_str.is_some(),
         meeting_name_str.is_some()
     );
+
+    if let Some(folder) = &meeting_folder {
+        if let Err(e) = super::record_only::spans().save(folder) {
+            warn!("Could not save who spoke when; the voices will not be named: {}", e);
+        }
+    }
 
     // Database save removed - frontend will handle this after receiving all transcripts
     info!("ℹ️ Skipping database save in Rust - frontend will save after all transcripts received");

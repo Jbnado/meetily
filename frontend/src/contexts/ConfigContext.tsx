@@ -1,5 +1,6 @@
 'use client';
 
+import { isRecordOnlyMode, saveRecordOnlyMode, syncRecordOnlyMode } from '@/lib/record-only';
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef } from 'react';
 import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
@@ -60,6 +61,10 @@ interface ConfigContextType {
   // Language preference
   selectedLanguage: string;
   setSelectedLanguage: (lang: string) => void;
+
+  // Record without live transcription; the recording is transcribed when it stops
+  recordOnly: boolean;
+  setRecordOnly: (enabled: boolean) => void;
 
   // UI preferences
   showConfidenceIndicator: boolean;
@@ -150,6 +155,18 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   });
 
   // UI preferences state
+  const [recordOnly, setRecordOnlyState] = useState<boolean>(isRecordOnlyMode);
+
+  // The Rust core keeps the mode only in memory, so it is told again on every start
+  useEffect(() => {
+    syncRecordOnlyMode(isRecordOnlyMode());
+  }, []);
+
+  const setRecordOnly = useCallback((enabled: boolean) => {
+    setRecordOnlyState(enabled);
+    saveRecordOnlyMode(enabled);
+  }, []);
+
   const [showConfidenceIndicator, setShowConfidenceIndicator] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('showConfidenceIndicator');
@@ -503,6 +520,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     setSelectedDevices,
     selectedLanguage,
     setSelectedLanguage: handleSetSelectedLanguage,
+    recordOnly,
+    setRecordOnly,
     showConfidenceIndicator,
     toggleConfidenceIndicator,
     betaFeatures,
@@ -526,6 +545,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     selectedDevices,
     selectedLanguage,
     handleSetSelectedLanguage,
+    recordOnly,
+    setRecordOnly,
     showConfidenceIndicator,
     toggleConfidenceIndicator,
     betaFeatures,

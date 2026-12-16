@@ -243,7 +243,14 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
 
-                    if !engine_clone.is_model_loaded().await {
+                    if crate::audio::record_only::is_enabled() {
+                        // Nothing is transcribed live; the span names the voices afterwards
+                        crate::audio::record_only::spans().note(
+                            chunk_timestamp,
+                            chunk_timestamp + chunk_duration,
+                            speaker,
+                        );
+                    } else if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
                     } else {
                         match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {

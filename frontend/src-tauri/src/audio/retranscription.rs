@@ -147,6 +147,16 @@ async fn previous_speakers<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) -> 
     })
 }
 
+/// The spans that tell which voice is the user's: the previous transcript when it has
+/// speakers, otherwise the spans a record-only recording saved in its folder.
+fn speaker_reference(from_transcript: Vec<LabelledSpan>, meeting_folder: &Path) -> Vec<LabelledSpan> {
+    if from_transcript.is_empty() {
+        super::record_only::read_spans(meeting_folder)
+    } else {
+        from_transcript
+    }
+}
+
 /// Progress update emitted during retranscription
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetranscriptionProgress {
@@ -296,7 +306,7 @@ async fn run_retranscription<R: Runtime>(
     // Deepgram takes the recording whole, so it can tell the voices apart
     if let Some(deepgram) = &deepgram {
         let (segments, duration_seconds) =
-            transcribe_diarized(&app, &meeting_id, &audio_path, deepgram, language.as_deref()).await?;
+            transcribe_diarized(&app, &meeting_id, &folder_path, &audio_path, deepgram, language.as_deref()).await?;
         return save_retranscription(&app, meeting_id, &folder_path, &audio_path, segments, duration_seconds, language).await;
     }
 
@@ -546,6 +556,7 @@ async fn run_retranscription<R: Runtime>(
 async fn transcribe_diarized<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,
+    meeting_folder: &Path,
     audio_path: &Path,
     deepgram: &DeepgramProvider,
     language: Option<&str>,
@@ -577,7 +588,7 @@ async fn transcribe_diarized<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    let previous = previous_speakers(app, meeting_id).await;
+    let previous = speaker_reference(previous_speakers(app, meeting_id).await, meeting_folder);
     let segments = segments_from_diarization(&transcript.utterances, &previous);
     if segments.is_empty() {
         warn!("No speech detected in audio");
@@ -1148,6 +1159,23 @@ mod tests {
         assert_eq!(segments[0].audio_end_time, Some(5.0));
         assert_eq!(segments[1].text, "Tudo.");
         assert_eq!(segments[1].speaker.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn record_only_meeting_takes_its_speakers_from_the_spans_saved_with_the_recording() {
+        let folder = std::env::temp_dir().join(format!("meetily-retranscription-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = crate::audio::record_only::SpeakerSpanLog::new();
+        log.note(0.0, 4.0, "me");
+        log.save(&folder).unwrap();
+
+        assert_eq!(speaker_reference(Vec::new(), &folder), vec![span(0.0, 4.0, "me")]);
+        assert_eq!(
+            speaker_reference(vec![span(1.0, 2.0, "others")], &folder),
+            vec![span(1.0, 2.0, "others")]
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
