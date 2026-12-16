@@ -4,7 +4,8 @@ export interface Message {
   timestamp: string;
 }
 
-export type TranscriptSpeaker = 'me' | 'others';
+// 'speaker_N' is a voice told apart by diarization when a recording is retranscribed
+export type TranscriptSpeaker = 'me' | 'others' | `speaker_${number}`;
 
 export interface Transcript {
   id: string;

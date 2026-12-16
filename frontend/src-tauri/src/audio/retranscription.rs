@@ -4,10 +4,14 @@ use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
+use super::speaker_turns::{merge_into_turns, name_speakers, LabelledSpan, Utterance};
+use super::transcription::deepgram_provider::{audio_content_type, DeepgramProvider};
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::database::repositories::setting::SettingsRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
+use crate::api::TranscriptSegment;
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -51,6 +55,97 @@ impl Drop for RetranscriptionGuard {
 /// latency requirement, and short redemption fragments speech at every
 /// natural sentence/topic pause (500ms-2s)
 const VAD_REDEMPTION_TIME_MS: u32 = 2000;
+
+/// Which engine transcribes the stored audio
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BatchProvider {
+    Whisper,
+    Parakeet,
+    Deepgram,
+}
+
+fn batch_provider(provider: Option<&str>) -> BatchProvider {
+    match provider {
+        Some("parakeet") => BatchProvider::Parakeet,
+        Some("deepgram") => BatchProvider::Deepgram,
+        _ => BatchProvider::Whisper,
+    }
+}
+
+/// Who spoke most of the given stretch of the recording, going by the transcript being replaced
+fn speaker_for_span(previous: &[LabelledSpan], start_s: f64, end_s: f64) -> Option<String> {
+    let mut spoken_s: Vec<(&str, f64)> = Vec::new();
+    for (span_start_s, span_end_s, speaker) in previous {
+        let overlap_s = end_s.min(*span_end_s) - start_s.max(*span_start_s);
+        if overlap_s <= 0.0 {
+            continue;
+        }
+        match spoken_s.iter_mut().find(|(name, _)| *name == speaker.as_str()) {
+            Some((_, total_s)) => *total_s += overlap_s,
+            None => spoken_s.push((speaker.as_str(), overlap_s)),
+        }
+    }
+
+    spoken_s
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(speaker, _)| speaker.to_string())
+}
+
+/// Segments for a recording Deepgram transcribed whole: one per turn, labelled with who spoke
+fn segments_from_diarization(utterances: &[Utterance], previous: &[LabelledSpan]) -> Vec<TranscriptSegment> {
+    let names = name_speakers(utterances, previous);
+
+    merge_into_turns(utterances)
+        .into_iter()
+        .map(|turn| TranscriptSegment {
+            id: format!("transcript-{}", uuid::Uuid::new_v4()),
+            text: turn.text,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            audio_start_time: Some(turn.start_s),
+            audio_end_time: Some(turn.end_s),
+            duration: Some(turn.end_s - turn.start_s),
+            speaker: names.get(&turn.speaker).cloned(),
+        })
+        .collect()
+}
+
+/// Build the Deepgram provider from the key saved in the transcription settings
+async fn deepgram_provider<R: Runtime>(
+    app: &AppHandle<R>,
+    model: Option<&str>,
+) -> Result<DeepgramProvider> {
+    let app_state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| anyhow!("App state not available"))?;
+    let api_key = SettingsRepository::get_transcript_api_key(app_state.db_manager.pool(), "deepgram")
+        .await
+        .map_err(|e| anyhow!("Failed to read the Deepgram API key: {}", e))?
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| anyhow!("Deepgram API key is not configured. Please add it in the transcription settings."))?;
+
+    DeepgramProvider::new(api_key, model.unwrap_or_default().to_string()).map_err(|e| anyhow!(e))
+}
+
+/// Speakers of the transcript about to be replaced, so the new one can keep them
+async fn previous_speakers<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) -> Vec<LabelledSpan> {
+    let Some(app_state) = app.try_state::<AppState>() else {
+        return Vec::new();
+    };
+
+    sqlx::query_as(
+        "SELECT audio_start_time, audio_end_time, speaker FROM transcripts
+         WHERE meeting_id = ? AND speaker IS NOT NULL
+           AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL",
+    )
+    .bind(meeting_id)
+    .fetch_all(app_state.db_manager.pool())
+    .await
+    .unwrap_or_else(|e| {
+        warn!("Could not read the previous speakers, the new transcript will have none: {}", e);
+        Vec::new()
+    })
+}
 
 /// Progress update emitted during retranscription
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,11 +197,13 @@ pub async fn start_retranscription<R: Runtime>(
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let engine = batch_provider(provider.as_deref());
     let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider).await;
 
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    // Unload the local engine after the batch job (success, failure, or cancellation)
+    if engine != BatchProvider::Deepgram {
+        super::common::unload_engine_after_batch(engine == BatchProvider::Parakeet).await;
+    }
 
     // Guard will automatically clear flag on drop
     // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -182,12 +279,26 @@ async fn run_retranscription<R: Runtime>(
     let audio_path = find_audio_file(&folder_path)?;
 
     // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
+    let engine = batch_provider(provider.as_deref());
+
+    // Fail before the slow decode when the cloud provider has no key
+    let deepgram = if engine == BatchProvider::Deepgram {
+        Some(deepgram_provider(&app, model.as_deref()).await?)
+    } else {
+        None
+    };
 
     info!(
         "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
         meeting_id, language, model, provider
     );
+
+    // Deepgram takes the recording whole, so it can tell the voices apart
+    if let Some(deepgram) = &deepgram {
+        let (segments, duration_seconds) =
+            transcribe_diarized(&app, &meeting_id, &audio_path, deepgram, language.as_deref()).await?;
+        return save_retranscription(&app, meeting_id, &folder_path, &audio_path, segments, duration_seconds, language).await;
+    }
 
     // Emit progress: decoding
     emit_progress(&app, &meeting_id, "decoding", 5, "Decoding audio file...");
@@ -300,12 +411,12 @@ async fn run_retranscription<R: Runtime>(
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
     // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if !use_parakeet {
+    let whisper_engine = if engine == BatchProvider::Whisper {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
     };
-    let parakeet_engine = if use_parakeet {
+    let parakeet_engine = if engine == BatchProvider::Parakeet {
         Some(get_or_init_parakeet(&app, model.as_deref()).await?)
     } else {
         None
@@ -369,7 +480,7 @@ async fn run_retranscription<R: Runtime>(
         }
 
         // Transcribe this segment
-        let (text, conf) = if use_parakeet {
+        let (text, conf) = if engine == BatchProvider::Parakeet {
             let engine = parakeet_engine.as_ref().unwrap();
             let text = engine
                 .transcribe_audio(segment.samples.clone())
@@ -417,12 +528,77 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
-
     // Create transcript segments with proper timestamps from VAD
-    let segments = create_transcript_segments(&all_transcripts);
+    let mut segments = create_transcript_segments(&all_transcripts);
 
-    // Save to database
+    // Keep the "me"/"others" labels of the transcript being replaced
+    let previous = previous_speakers(&app, &meeting_id).await;
+    for segment in &mut segments {
+        if let (Some(start_s), Some(end_s)) = (segment.audio_start_time, segment.audio_end_time) {
+            segment.speaker = speaker_for_span(&previous, start_s, end_s);
+        }
+    }
+
+    save_retranscription(&app, meeting_id, &folder_path, &audio_path, segments, duration_seconds, language).await
+}
+
+/// Transcribe the stored recording with Deepgram in one request, one segment per turn of speech
+async fn transcribe_diarized<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: &str,
+    audio_path: &Path,
+    deepgram: &DeepgramProvider,
+    language: Option<&str>,
+) -> Result<(Vec<TranscriptSegment>, f64)> {
+    emit_progress(app, meeting_id, "decoding", 5, "Reading audio file...");
+
+    let audio = tokio::fs::read(audio_path)
+        .await
+        .map_err(|e| anyhow!("Could not read {}: {}", audio_path.display(), e))?;
+
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+
+    emit_progress(
+        app,
+        meeting_id,
+        "transcribing",
+        25,
+        &format!("Sending {:.0} MB to Deepgram, this can take a few minutes...", audio.len() as f64 / 1_048_576.0),
+    );
+
+    let transcript = deepgram
+        .transcribe_file_diarized(audio.into(), audio_content_type(audio_path), language)
+        .await
+        .map_err(|e| anyhow!("Deepgram transcription failed: {}", e))?;
+
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+
+    let previous = previous_speakers(app, meeting_id).await;
+    let segments = segments_from_diarization(&transcript.utterances, &previous);
+    if segments.is_empty() {
+        warn!("No speech detected in audio");
+        return Err(anyhow!("No speech detected in audio file"));
+    }
+
+    Ok((segments, transcript.duration_s))
+}
+
+/// Replace the meeting's transcript with the new segments, in the database and in its folder
+async fn save_retranscription<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting_id: String,
+    folder_path: &Path,
+    audio_path: &Path,
+    segments: Vec<TranscriptSegment>,
+    duration_seconds: f64,
+    language: Option<String>,
+) -> Result<RetranscriptionResult> {
+    emit_progress(app, &meeting_id, "saving", 80, "Saving transcripts...");
+
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
@@ -442,8 +618,8 @@ async fn run_retranscription<R: Runtime>(
 
     for segment in &segments {
         sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&segment.id)
         .bind(&meeting_id)
@@ -452,6 +628,7 @@ async fn run_retranscription<R: Runtime>(
         .bind(segment.audio_start_time)
         .bind(segment.audio_end_time)
         .bind(segment.duration)
+        .bind(&segment.speaker)
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
@@ -467,9 +644,9 @@ async fn run_retranscription<R: Runtime>(
     );
 
     // Write updated transcripts.json and metadata.json to the meeting folder
-    emit_progress(&app, &meeting_id, "saving", 90, "Writing transcript files...");
+    emit_progress(app, &meeting_id, "saving", 90, "Writing transcript files...");
 
-    if let Err(e) = write_transcripts_json(&folder_path, &segments) {
+    if let Err(e) = write_transcripts_json(folder_path, &segments) {
         warn!("Failed to write transcripts.json: {}", e);
     }
 
@@ -481,7 +658,7 @@ async fn run_retranscription<R: Runtime>(
         .to_string();
 
     if let Err(e) = write_retranscription_metadata(
-        &folder_path,
+        folder_path,
         &meeting_id,
         duration_seconds,
         &audio_filename,
@@ -489,7 +666,7 @@ async fn run_retranscription<R: Runtime>(
         warn!("Failed to update metadata.json: {}", e);
     }
 
-    emit_progress(&app, &meeting_id, "complete", 100, "Retranscription complete");
+    emit_progress(app, &meeting_id, "complete", 100, "Retranscription complete");
 
     Ok(RetranscriptionResult {
         meeting_id,
@@ -912,6 +1089,72 @@ mod tests {
         assert_ne!(segments[0].id, segments[1].id);
         assert!(segments[0].id.starts_with("transcript-"));
         assert!(segments[1].id.starts_with("transcript-"));
+    }
+
+    #[test]
+    fn deepgram_is_a_batch_provider() {
+        assert_eq!(batch_provider(Some("deepgram")), BatchProvider::Deepgram);
+    }
+
+    #[test]
+    fn parakeet_is_a_batch_provider() {
+        assert_eq!(batch_provider(Some("parakeet")), BatchProvider::Parakeet);
+    }
+
+    #[test]
+    fn whisper_is_the_default_batch_provider() {
+        assert_eq!(batch_provider(None), BatchProvider::Whisper);
+        assert_eq!(batch_provider(Some("whisper")), BatchProvider::Whisper);
+    }
+
+    fn span(start_s: f64, end_s: f64, speaker: &str) -> LabelledSpan {
+        (start_s, end_s, speaker.to_string())
+    }
+
+    #[test]
+    fn new_segment_keeps_the_speaker_of_the_segment_it_replaces() {
+        let previous = [span(0.0, 4.0, "me"), span(5.0, 9.0, "others")];
+        assert_eq!(speaker_for_span(&previous, 5.5, 8.0), Some("others".to_string()));
+    }
+
+    #[test]
+    fn new_segment_gets_the_speaker_who_spoke_longest_in_it() {
+        // "me" spoke 3s + 3s, "others" 4s in between
+        let previous = [span(0.0, 3.0, "me"), span(3.0, 7.0, "others"), span(7.0, 10.0, "me")];
+        assert_eq!(speaker_for_span(&previous, 0.0, 10.0), Some("me".to_string()));
+    }
+
+    #[test]
+    fn diarized_recording_becomes_one_segment_per_turn_with_its_speaker() {
+        let said = |start_s: f64, end_s: f64, speaker: u32, text: &str| Utterance {
+            start_s,
+            end_s,
+            speaker,
+            text: text.to_string(),
+        };
+        let utterances = [
+            said(0.0, 2.0, 0, "Bom dia."),
+            said(2.5, 5.0, 0, "Tudo bem?"),
+            said(5.2, 7.0, 1, "Tudo."),
+        ];
+        let previous = [span(5.0, 7.0, "me")];
+
+        let segments = segments_from_diarization(&utterances, &previous);
+
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].text, "Bom dia. Tudo bem?");
+        assert_eq!(segments[0].speaker.as_deref(), Some("speaker_1"));
+        assert_eq!(segments[0].audio_start_time, Some(0.0));
+        assert_eq!(segments[0].audio_end_time, Some(5.0));
+        assert_eq!(segments[1].text, "Tudo.");
+        assert_eq!(segments[1].speaker.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn new_segment_has_no_speaker_where_nothing_was_transcribed_before() {
+        let previous = [span(0.0, 4.0, "me")];
+        assert_eq!(speaker_for_span(&previous, 10.0, 12.0), None);
+        assert_eq!(speaker_for_span(&[], 0.0, 5.0), None);
     }
 
     #[test]
