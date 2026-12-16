@@ -111,6 +111,11 @@ impl ContinuousVadProcessor {
             * 1000.0
     }
 
+    /// When the speech still being spoken began (it becomes the next segment's start)
+    pub fn speech_in_progress_since_ms(&self) -> Option<f64> {
+        self.in_speech.then(|| self.segment_start_ms())
+    }
+
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {

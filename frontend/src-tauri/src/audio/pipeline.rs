@@ -11,7 +11,8 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor};
+use super::segment_merger::SegmentMerger;
+use super::vad::{ContinuousVadProcessor, SpeechSegment};
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -755,6 +756,8 @@ pub struct AudioPipeline {
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
     state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
+    // Joins short VAD bursts into longer clips before transcription
+    segment_merger: SegmentMerger,
     sample_rate: u32,
     chunk_id_counter: u64,
     // Performance optimization: reduce logging frequency
@@ -836,6 +839,7 @@ impl AudioPipeline {
             transcription_sender,
             state,
             vad_processor,
+            segment_merger: SegmentMerger::new(),
             sample_rate,
             chunk_id_counter: 0,
             // Performance optimization: reduce logging frequency
@@ -927,35 +931,18 @@ impl AudioPipeline {
                             match self.vad_processor.process_audio(&mixed_with_gain) {
                                 Ok(speech_segments) => {
                                     for segment in speech_segments {
-                                        let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-
-                                        if segment.samples.len() >= 800 {  // Minimum 50ms at 16kHz - matches Parakeet capability
-                                            info!("📤 Sending VAD segment: {:.1}ms, {} samples",
-                                                  duration_ms, segment.samples.len());
-
-                                            let transcription_chunk = AudioChunk {
-                                                data: segment.samples,
-                                                sample_rate: 16000,
-                                                timestamp: segment.start_timestamp_ms / 1000.0,
-                                                chunk_id: self.chunk_id_counter,
-                                                // Mixed audio; the type says who mostly spoke
-                                                device_type: self.speakers.speaker(segment.start_timestamp_ms, segment.end_timestamp_ms),
-                                            };
-
-                                            if let Err(e) = self.transcription_sender.send(transcription_chunk) {
-                                                warn!("Failed to send VAD segment: {}", e);
-                                            } else {
-                                                self.chunk_id_counter += 1;
-                                            }
-                                        } else {
-                                            debug!("⏭️ Dropping short VAD segment: {:.1}ms ({} samples < 800)",
-                                                   duration_ms, segment.samples.len());
-                                        }
+                                        self.queue_speech_segment(segment);
                                     }
                                 }
                                 Err(e) => {
                                     warn!("⚠️ VAD error: {}", e);
                                 }
+                            }
+
+                            // A held clip goes out once its speaker has stopped talking
+                            let speech_since_ms = self.vad_processor.speech_in_progress_since_ms();
+                            if let Some((clip, speaker)) = self.segment_merger.take_stale(self.speakers.elapsed_ms, speech_since_ms) {
+                                self.send_for_transcription(clip, speaker);
                             }
 
                             // STEP 4: Send mixed audio for recording (WAV file)
@@ -997,30 +984,7 @@ impl AudioPipeline {
         match self.vad_processor.flush() {
             Ok(final_segments) => {
                 for segment in final_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-
-                    // Send segments >= 50ms (800 samples at 16kHz) - matches main pipeline filter
-                    if segment.samples.len() >= 800 {
-                        info!("📤 Sending final VAD segment to Whisper: {:.1}ms duration, {} samples",
-                              duration_ms, segment.samples.len());
-
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            chunk_id: self.chunk_id_counter,
-                            device_type: self.speakers.speaker(segment.start_timestamp_ms, segment.end_timestamp_ms),
-                        };
-
-                        if let Err(e) = self.transcription_sender.send(transcription_chunk) {
-                            warn!("Failed to send final VAD segment: {}", e);
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        info!("⏭️ Skipping short final segment: {:.1}ms ({} samples < 800)",
-                              duration_ms, segment.samples.len());
-                    }
+                    self.queue_speech_segment(segment);
                 }
             }
             Err(e) => {
@@ -1028,7 +992,46 @@ impl AudioPipeline {
             }
         }
 
+        if let Some((clip, speaker)) = self.segment_merger.flush() {
+            self.send_for_transcription(clip, speaker);
+        }
+
         Ok(())
+    }
+
+    /// Hand a VAD segment to the merger and send whatever clips it releases
+    fn queue_speech_segment(&mut self, segment: SpeechSegment) {
+        // Minimum 50ms at 16kHz - matches Parakeet capability
+        if segment.samples.len() < 800 {
+            debug!("⏭️ Dropping short VAD segment: {:.1}ms ({} samples < 800)",
+                   segment.end_timestamp_ms - segment.start_timestamp_ms, segment.samples.len());
+            return;
+        }
+
+        // Mixed audio; the type says who mostly spoke
+        let speaker = self.speakers.speaker(segment.start_timestamp_ms, segment.end_timestamp_ms);
+        for (clip, speaker) in self.segment_merger.push(segment, speaker) {
+            self.send_for_transcription(clip, speaker);
+        }
+    }
+
+    fn send_for_transcription(&mut self, clip: SpeechSegment, speaker: DeviceType) {
+        info!("📤 Sending speech clip: {:.1}ms, {} samples",
+              clip.end_timestamp_ms - clip.start_timestamp_ms, clip.samples.len());
+
+        let transcription_chunk = AudioChunk {
+            data: clip.samples,
+            sample_rate: 16000,
+            timestamp: clip.start_timestamp_ms / 1000.0,
+            chunk_id: self.chunk_id_counter,
+            device_type: speaker,
+        };
+
+        if let Err(e) = self.transcription_sender.send(transcription_chunk) {
+            warn!("Failed to send speech clip: {}", e);
+        } else {
+            self.chunk_id_counter += 1;
+        }
     }
 
 }
