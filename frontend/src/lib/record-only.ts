@@ -25,6 +25,16 @@ export function saveRecordOnlyMode(enabled: boolean): void {
   syncRecordOnlyMode(enabled);
 }
 
+/**
+ * Whether the recording that just stopped still needs its transcript. The mode belongs to
+ * Deepgram: with a local engine the meeting was transcribed live, switch or no switch.
+ */
+export async function transcribesAfterRecording(): Promise<boolean> {
+  if (!isRecordOnlyMode()) return false;
+  const config = await configService.getTranscriptConfig().catch(() => null);
+  return config?.provider === 'deepgram';
+}
+
 /** Tell the Rust core, which keeps the mode only in memory */
 export function syncRecordOnlyMode(enabled: boolean): void {
   invoke('set_record_only_mode', { enabled }).catch(err =>

@@ -243,7 +243,10 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
 
-                    if crate::audio::record_only::is_enabled() {
+                    if crate::audio::record_only::skips_live_transcription(
+                        crate::audio::record_only::is_enabled(),
+                        engine_clone.provider_name(),
+                    ) {
                         // Nothing is transcribed live; the span names the voices afterwards
                         crate::audio::record_only::spans().note(
                             chunk_timestamp,

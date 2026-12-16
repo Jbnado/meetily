@@ -22,6 +22,12 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
+/// The mode belongs to Deepgram: a local engine keeps transcribing live even when the
+/// switch was left on, because nothing would send its recording anywhere afterwards.
+pub fn skips_live_transcription(enabled: bool, provider_name: &str) -> bool {
+    enabled && provider_name == "Deepgram"
+}
+
 #[tauri::command]
 pub async fn set_record_only_mode(enabled: bool) -> Result<(), String> {
     ENABLED.store(enabled, Ordering::SeqCst);
@@ -88,6 +94,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn only_deepgram_stops_transcribing_live_in_record_only_mode() {
+        assert!(skips_live_transcription(true, "Deepgram"));
+        assert!(!skips_live_transcription(true, "Parakeet (direct)"));
+        assert!(!skips_live_transcription(true, "Whisper (direct)"));
+        assert!(!skips_live_transcription(false, "Deepgram"));
     }
 
     #[test]

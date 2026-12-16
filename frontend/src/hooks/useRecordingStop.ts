@@ -8,7 +8,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
-import { isRecordOnlyMode, transcribeRecording } from '@/lib/record-only';
+import { transcribesAfterRecording, transcribeRecording } from '@/lib/record-only';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -298,7 +298,7 @@ export function useRecordingStop(
           await markMeetingAsSaved();
 
           // Record-only mode: the meeting was saved without a transcript, so get it now
-          const transcribesAfterwards = isRecordOnlyMode() && !!folderPath;
+          const transcribesAfterwards = !!folderPath && await transcribesAfterRecording();
           if (transcribesAfterwards) {
             void transcribeRecording(meetingId, folderPath);
           }
