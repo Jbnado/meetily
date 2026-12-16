@@ -18,7 +18,7 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: 'ko', label: 'Korean' },
   { code: 'fr', label: 'French' },
   { code: 'ja', label: 'Japanese' },
-  { code: 'pt', label: 'Portuguese' },
+  { code: 'pt', label: 'Portuguese (Brazil)' },
   { code: 'it', label: 'Italian' },
   { code: 'nl', label: 'Dutch' },
   { code: 'pl', label: 'Polish' },

@@ -166,6 +166,7 @@ pub(crate) fn language_name_from_code(code: &str) -> Option<&'static str> {
     let lookup: &str = match normalised.as_str() {
         "zh-cn" => "zh",
         "zh-tw" => return Some("Traditional Chinese"),
+        "pt-pt" => return Some("European Portuguese"),
         other => other.split('-').next().unwrap_or(other),
     };
     match lookup {
@@ -177,7 +178,8 @@ pub(crate) fn language_name_from_code(code: &str) -> Option<&'static str> {
         "ko" => Some("Korean"),
         "fr" => Some("French"),
         "ja" => Some("Japanese"),
-        "pt" => Some("Portuguese"),
+        // Plain "pt" means Brazil here, as it does for transcription
+        "pt" => Some("Brazilian Portuguese"),
         "it" => Some("Italian"),
         "nl" => Some("Dutch"),
         "pl" => Some("Polish"),
@@ -644,6 +646,18 @@ async fn normalize_markdown_to_english(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portuguese_summary_language_is_brazilian() {
+        assert_eq!(language_name_from_code("pt"), Some("Brazilian Portuguese"));
+        assert_eq!(language_name_from_code("pt-BR"), Some("Brazilian Portuguese"));
+        assert_eq!(language_name_from_code("pt_br"), Some("Brazilian Portuguese"));
+    }
+
+    #[test]
+    fn european_portuguese_summary_language_stays_european() {
+        assert_eq!(language_name_from_code("pt-PT"), Some("European Portuguese"));
+    }
 
     #[test]
     fn chunk_text_preserves_content_after_early_sentence_boundary() {
